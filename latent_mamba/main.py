@@ -1063,13 +1063,14 @@ class LatentMamba(nn.Module):
         """Mean target cross-entropy per example after ``cache``, shape (B,)."""
         hidden, _ = self.backbone(self.embed(self._answer_inputs(target_ids)), cache)
         logits = self.lm_head(hidden)
+        compute_dtype = torch.promote_types(logits.dtype, torch.float32)
         token_loss = F.cross_entropy(
-            logits.transpose(1, 2),
+            logits.transpose(1, 2).to(compute_dtype),
             target_ids,
             ignore_index=IGNORE_INDEX,
             reduction="none",
         )
-        mask = (target_ids != IGNORE_INDEX).float()
+        mask = (target_ids != IGNORE_INDEX).to(compute_dtype)
         return (token_loss * mask).sum(1) / mask.sum(1).clamp(min=1.0)
 
     def _run_thoughts(
@@ -1146,11 +1147,11 @@ class LatentMamba(nn.Module):
 
         h, cache = self.encode_prompt(prompt_ids, prompt_mask)
         caches: list[MambaCache] = []
-        lambdas: list[Tensor] = []
+        halt_logits: list[Tensor] = []
         for _ in range(max_thoughts):
             h, cache, halt_logit = self.thought_step(h, cache)
             caches.append(cache)
-            lambdas.append(torch.sigmoid(halt_logit))
+            halt_logits.append(halt_logit)
 
         # Score the answer from every step's state in one batched pass.
         per_step = self._per_example_answer_loss(
@@ -1158,27 +1159,41 @@ class LatentMamba(nn.Module):
         )
         per_step = per_step.view(max_thoughts, bsz).transpose(0, 1)  # (B, N)
 
-        lam = torch.stack(lambdas, dim=1)  # (B, N)
-        lam = torch.cat([lam[:, :-1], torch.ones_like(lam[:, :1])], dim=1)
-        log_continue = torch.log1p(-lam[:, :-1].clamp(max=1.0 - 1e-6))
-        log_survive = F.pad(
-            torch.cumsum(log_continue, dim=1), (1, 0)
-        )  # log prod_{j<n} (1 - lambda_j)
-        p = lam * torch.exp(log_survive)
+        # Compute halting probabilities and KL in at least float32 and log-space
+        # so bf16/fp16 never saturate sigmoid to 1.0 (zeroing gradients) or
+        # underflow log(p) to -inf/NaN.
+        compute_dtype = torch.promote_types(per_step.dtype, torch.float32)
+        with torch.autocast(prompt_ids.device.type, enabled=False):
+            per_step_f = per_step.to(compute_dtype)
+            z = torch.stack(halt_logits, dim=1).to(compute_dtype)  # (B, N)
+            log_halt = torch.cat(
+                [F.logsigmoid(z[:, :-1]), z.new_zeros(bsz, 1)], dim=1
+            )
+            log_continue = F.logsigmoid(-z[:, :-1])
+            log_survive = F.pad(
+                torch.cumsum(log_continue, dim=1), (1, 0)
+            )  # log prod_{j<n} (1 - lambda_j)
+            log_p = log_halt + log_survive
+            p = torch.exp(log_p)
 
-        steps = torch.arange(1, max_thoughts + 1, device=p.device, dtype=p.dtype)
-        geometric = prior * (1.0 - prior) ** (steps - 1)
-        geometric = geometric / geometric.sum()
-        kl = (p * (torch.log(p.clamp(min=1e-12)) - torch.log(geometric))).sum(1).mean()
+            steps = torch.arange(
+                1, max_thoughts + 1, device=p.device, dtype=compute_dtype
+            )
+            log_geometric = math.log(prior) + (steps - 1.0) * math.log1p(-prior)
+            log_geometric = log_geometric - torch.logsumexp(log_geometric, dim=0)
+            kl = (p * (log_p - log_geometric)).sum(1).mean()
 
-        reconstruction = (p * per_step).sum(1).mean()
+            reconstruction = (p * per_step_f).sum(1).mean()
+            loss = reconstruction + beta * kl
+            expected_thoughts = (p * steps).sum(1)
+
         return PonderLossOutput(
-            loss=reconstruction + beta * kl,
+            loss=loss,
             reconstruction=reconstruction,
             kl=kl,
             halting_distribution=p,
-            per_step_loss=per_step,
-            expected_thoughts=(p * steps).sum(1),
+            per_step_loss=per_step_f,
+            expected_thoughts=expected_thoughts,
         )
 
     # ----- inference ------------------------------------------------------ #
@@ -1230,7 +1245,8 @@ class LatentMamba(nn.Module):
         h, cache = self.encode_prompt(prompt_ids, prompt_mask)
         halted = torch.zeros(bsz, dtype=torch.bool, device=device)
         n_used = torch.zeros(bsz, dtype=torch.long, device=device)
-        survive = torch.ones(bsz, device=device, dtype=h.dtype)
+        survive_dtype = torch.promote_types(h.dtype, torch.float32)
+        survive = torch.ones(bsz, device=device, dtype=survive_dtype)
 
         for _ in range(max_thoughts):
             if bool(halted.all()):
@@ -1242,9 +1258,8 @@ class LatentMamba(nn.Module):
             cache = cache_new.where(active, cache)
             n_used += active.long()
             if halt_rule == "learned":
-                survive = torch.where(
-                    active, survive * (1.0 - torch.sigmoid(halt_logit)), survive
-                )
+                lam = torch.sigmoid(halt_logit.to(survive_dtype))
+                survive = torch.where(active, survive * (1.0 - lam), survive)
                 halted |= active & (1.0 - survive >= halt_threshold)
             elif halt_rule == "convergence":
                 halted |= active & (delta < convergence_tol)

@@ -30,12 +30,13 @@ bench    State size, peak memory and latency against thinking budget for
 report   Collect every eval and bench JSON into markdown tables.
 upload   Upload a run folder or result file to the Hugging Face Hub.
 
-Results go to https://huggingface.co/kye/latent-mamba by default, one folder
+Uploading to the Hugging Face Hub is opt-in: pass ``--hf-upload --hf-repo
+<owner>/<repo>`` (with ``HF_TOKEN`` or ``hf auth login``) to upload one folder
 per run (``{dataset}-{model}-{method}/`` with checkpoints, run.json,
-metrics.jsonl and eval JSON). ``train`` checks the token before training,
-uploads after every phase and again at the end; pass ``--no-hf-upload`` to
-skip. ``--wandb`` logs to Weights & Biases. Training resumes by default:
-rerunning the same command skips phases already finished in ``--out``.
+metrics.jsonl and eval JSON) after every phase and again at the end; newly
+created repos are private by default (pass ``--no-hf-private`` for public).
+``--wandb`` logs to Weights & Biases. Training resumes by default: rerunning
+the same command skips phases already finished in ``--out``.
 
 Full recipe (GSM8k shown; ProsQA/ProntoQA run the CoT stage inside the latent
 run, as Coconut does, so they need no --init-from)::
@@ -1155,19 +1156,72 @@ def broadcast_params(model: nn.Module, d: DistInfo) -> None:
             dist.broadcast(t.data, src=0)
 
 
-def allreduce_grads(params: list[nn.Parameter], d: DistInfo) -> None:
-    """Average gradients across ranks. Missing gradients count as zero."""
-    if d.world == 1:
+def allreduce_grads(
+    params: list[nn.Parameter], d: DistInfo, bucket_bytes: int = 32 * 1024 * 1024
+) -> None:
+    """Average gradients across ranks without materialising grads for unused params.
+
+    Parameters whose ``grad`` is ``None`` on every rank stay ``None`` so
+    optimizers like AdamW do not apply decoupled weight decay to inactive
+    modules. Active gradients are all-reduced in bounded buckets to avoid a
+    full-model temporary allocation.
+    """
+    if d.world == 1 or not params:
         return
-    grads = [p.grad if p.grad is not None else torch.zeros_like(p) for p in params]
-    flat = torch.cat([g.reshape(-1) for g in grads])
-    dist.all_reduce(flat)
-    flat /= d.world
-    offset = 0
-    for p in params:
-        n = p.numel()
-        p.grad = flat[offset : offset + n].view_as(p).clone()
-        offset += n
+    has_grad = torch.tensor(
+        [p.grad is not None for p in params], device=d.device, dtype=torch.uint8
+    )
+    dist.all_reduce(has_grad, op=dist.ReduceOp.MAX)
+
+    active: list[nn.Parameter] = []
+    for p, flag in zip(params, has_grad.tolist()):
+        if not flag:
+            continue
+        if p.grad is None:
+            p.grad = torch.zeros_like(p)
+        active.append(p)
+
+    # Group by dtype and reduce in bounded contiguous buckets.
+    by_dtype: dict[torch.dtype, list[nn.Parameter]] = {}
+    for p in active:
+        assert p.grad is not None
+        by_dtype.setdefault(p.grad.dtype, []).append(p)
+
+    def flush(bucket: list[nn.Parameter]) -> None:
+        if not bucket:
+            return
+        if len(bucket) == 1:
+            g = bucket[0].grad
+            assert g is not None
+            dist.all_reduce(g)
+            g.div_(d.world)
+            return
+        flat = torch.cat([p.grad.reshape(-1) for p in bucket])  # type: ignore[union-attr]
+        dist.all_reduce(flat)
+        flat.div_(d.world)
+        offset = 0
+        for p in bucket:
+            n = p.numel()
+            p.grad.copy_(flat[offset : offset + n].view_as(p))  # type: ignore[union-attr]
+            offset += n
+
+    for group in by_dtype.values():
+        bucket: list[nn.Parameter] = []
+        used = 0
+        for p in group:
+            assert p.grad is not None
+            nbytes = p.numel() * p.grad.element_size()
+            if nbytes >= bucket_bytes:
+                flush(bucket)
+                bucket, used = [], 0
+                flush([p])
+                continue
+            if bucket and used + nbytes > bucket_bytes:
+                flush(bucket)
+                bucket, used = [], 0
+            bucket.append(p)
+            used += nbytes
+        flush(bucket)
 
 
 def autocast(device: torch.device, dtype: str) -> contextlib.AbstractContextManager:
@@ -1246,29 +1300,42 @@ def jsonable_args(args: argparse.Namespace) -> dict:
     return {k: v for k, v in vars(args).items() if k != "fn"}
 
 
-DEFAULT_HF_REPO = "kye/latent-mamba"
+HF_UPLOAD_ALLOW_PATTERNS = [
+    "*.pt",
+    "run.json",
+    "progress.json",
+    "metrics.jsonl",
+    "eval_*.json",
+    "bench*.json",
+    "report.md",
+]
 
 
-def add_hf_args(p: argparse.ArgumentParser, default_upload: bool) -> None:
+def add_hf_args(p: argparse.ArgumentParser, default_upload: bool = False) -> None:
     g = p.add_argument_group("hugging face upload")
     g.add_argument(
-        "--hf-repo", default=DEFAULT_HF_REPO, help="model repo to upload results to"
+        "--hf-repo",
+        default=None,
+        help="model repo to upload results to, e.g. <user>/<repo> (required with --hf-upload)",
     )
     g.add_argument(
         "--hf-upload",
         action=argparse.BooleanOptionalAction,
         default=default_upload,
-        help="upload to --hf-repo (needs HF_TOKEN or `hf auth login`)",
+        help="upload to --hf-repo (opt-in; needs --hf-repo and HF_TOKEN or `hf auth login`)",
     )
     g.add_argument(
         "--hf-private",
-        action="store_true",
-        help="create the repo as private if it does not exist",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="create the repo as private if it does not exist (default: True)",
     )
 
 
-def hf_prepare(repo: str, private: bool) -> None:
+def hf_prepare(repo: str | None, private: bool) -> None:
     """Check the token and create the repo, so a bad token fails before training, not after."""
+    if not repo:
+        raise SystemExit("--hf-upload requires --hf-repo <owner>/<repo>")
     from huggingface_hub import HfApi
 
     api = HfApi()
@@ -1308,6 +1375,7 @@ def hf_upload(
                     folder_path=str(local),
                     path_in_repo=path_in_repo,
                     commit_message=message,
+                    allow_patterns=HF_UPLOAD_ALLOW_PATTERNS,
                     ignore_patterns=["*.tmp", "wandb/*"],
                 )
             else:
@@ -1329,7 +1397,7 @@ def hf_upload(
     if strict:
         raise SystemExit(f"could not upload {local} to {repo}")
     print(
-        f"warning: giving up on uploading {local}; retry later with: python train.py upload --path {local}"
+        f"warning: giving up on uploading {local}; retry later with: python train.py upload --path {local} --hf-repo {repo}"
     )
     return False
 
@@ -1678,6 +1746,8 @@ def train_cmd(args: argparse.Namespace) -> None:
         opt = torch.optim.AdamW(
             params, lr=args.lr, weight_decay=args.weight_decay
         )  # reset per stage, as Coconut
+        use_scaler = args.dtype == "fp16" and d.device.type == "cuda"
+        scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
         eval_kw = phase_eval(phase, preset, ponder_max)
         best = -1.0
         log(
@@ -1735,14 +1805,16 @@ def train_cmd(args: argparse.Namespace) -> None:
                         )
                         loss = out_l.loss
                         info = {"thoughts": out_l.n_thoughts.float().mean().item()}
-                (loss / args.grad_accum).backward()
+                scaler.scale(loss / args.grad_accum).backward()
                 examples_seen += per_step
                 if (bi + 1) % args.grad_accum == 0 or bi + 1 == n_batches:
                     allreduce_grads(params, d)
+                    scaler.unscale_(opt)
                     grad_norm = nn.utils.clip_grad_norm_(
                         params, args.grad_clip if args.grad_clip > 0 else float("inf")
                     )
-                    opt.step()
+                    scaler.step(opt)
+                    scaler.update()
                     opt.zero_grad(set_to_none=True)
                     step += 1
                     if step % args.log_every == 0:
@@ -1913,6 +1985,8 @@ def eval_modes(ckpt: dict, preset: Preset, kind: str) -> list[tuple[str, dict]]:
 def eval_cmd(args: argparse.Namespace) -> None:
     d = setup_dist(args.device)
     torch.manual_seed(args.seed)
+    if args.hf_upload and d.is_main:
+        hf_prepare(args.hf_repo, args.hf_private)
     kernels = install_scan(args.fused_scan, d.device)
     bundle, ckpt = load_checkpoint(args.ckpt, args.chunk_size)
     bundle.model.to(d.device)
@@ -2008,7 +2082,6 @@ def eval_cmd(args: argparse.Namespace) -> None:
             log_eval_to_wandb(wb, result)
             wb.finish()
         if args.hf_upload:
-            hf_prepare(args.hf_repo, args.hf_private)
             hf_upload(
                 args.hf_repo, path, f"{run_dir}/{path.name}", f"{run_dir}: {path.name}"
             )
@@ -2432,7 +2505,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=True,
         help="skip phases already finished in --out (progress.json + last.pt)",
     )
-    add_hf_args(p, default_upload=True)
+    add_hf_args(p, default_upload=False)
     p.set_defaults(fn=train_cmd)
 
     p = sub.add_parser("eval", help="evaluate a checkpoint")
@@ -2473,7 +2546,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--device")
     add_wandb_args(p)
-    add_hf_args(p, default_upload=True)
+    add_hf_args(p, default_upload=False)
     p.set_defaults(fn=eval_cmd)
 
     p = sub.add_parser(
@@ -2521,8 +2594,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="file or folder, e.g. runs/gsm8k-mamba2-130m-latent",
     )
     p.add_argument("--path-in-repo", help="default: the file or folder name")
-    p.add_argument("--hf-repo", default=DEFAULT_HF_REPO)
-    p.add_argument("--hf-private", action="store_true")
+    p.add_argument("--hf-repo", required=True, help="target repo, e.g. <user>/<repo>")
+    p.add_argument(
+        "--hf-private",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="create the repo as private if it does not exist (default: True)",
+    )
     p.set_defaults(fn=upload_cmd)
     return parser
 
