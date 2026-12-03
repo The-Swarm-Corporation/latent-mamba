@@ -11,8 +11,8 @@
 #   METHODS        runs to do, in order                                           (default "cot nocot latent")
 #   NGPU           GPUs to use                                                    (default: all visible)
 #   WORKDIR        persistent directory, e.g. a RunPod network volume             (default /workspace)
-#   HF_TOKEN       Hugging Face write token. Without it nothing is uploaded.
-#   HF_REPO        upload target                                                  (default kye/latent-mamba)
+#   HF_TOKEN       Hugging Face write token. Requires HF_REPO to upload.
+#   HF_REPO        upload target, e.g. <user>/<repo> (disabled unless set)
 #   WANDB_API_KEY  turns on Weights & Biases logging (also WANDB_PROJECT, WANDB_ENTITY)
 #   TRAIN_ARGS     extra arguments for every train call, e.g. "--batch-size 16 --grad-accum 2"
 #   EVAL_ARGS      extra arguments for every eval call
@@ -27,7 +27,7 @@ MODEL=${MODEL:-mamba2-130m}
 DATASET=${DATASET:-gsm8k}
 METHODS=${METHODS:-"cot nocot latent"}
 WORKDIR=${WORKDIR:-/workspace}
-HF_REPO=${HF_REPO:-kye/latent-mamba}
+HF_REPO=${HF_REPO:-}
 BENCH=${BENCH:-1}
 KEEP_ALIVE=${KEEP_ALIVE:-1}
 TRAIN_ARGS=${TRAIN_ARGS:-}
@@ -70,10 +70,10 @@ if [ "$FUSED" = 1 ] && python -c "import sys, torch; sys.exit(0 if torch.cuda.is
 fi
 
 FLAGS=()
-if [ -n "${HF_TOKEN:-}" ]; then
-  FLAGS+=(--hf-repo "$HF_REPO")
+if [ -n "${HF_TOKEN:-}" ] && [ -n "${HF_REPO:-}" ]; then
+  FLAGS+=(--hf-upload --hf-repo "$HF_REPO")
 else
-  echo "warning: HF_TOKEN is not set, results will NOT be uploaded to $HF_REPO"
+  echo "note: Hugging Face upload is off (set both HF_TOKEN and HF_REPO to enable)"
   FLAGS+=(--no-hf-upload)
 fi
 if [ -n "${WANDB_API_KEY:-}" ]; then
@@ -156,11 +156,11 @@ fi
 
 # 5. Report over every run on this volume, then upload the report and benchmark
 python latent_mamba/train.py report --runs "$RUNS" --out "$RUNS/report.md"
-if [ -n "${HF_TOKEN:-}" ]; then
+if [ -n "${HF_TOKEN:-}" ] && [ -n "${HF_REPO:-}" ]; then
   python latent_mamba/train.py upload --path "$RUNS/report.md" --path-in-repo report.md --hf-repo "$HF_REPO"
   [ -f "$RUNS/bench/bench-$MODEL.json" ] && \
     python latent_mamba/train.py upload --path "$RUNS/bench/bench-$MODEL.json" --path-in-repo "bench/bench-$MODEL.json" --hf-repo "$HF_REPO"
 fi
 
 trap - ERR
-finish "=== $(date -u) pipeline finished: https://huggingface.co/$HF_REPO"
+finish "=== $(date -u) pipeline finished${HF_REPO:+: https://huggingface.co/$HF_REPO}"
